@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { api } from './api.js';
 
 const empty = { name: '', email: '', phone: '', message: '', team: 'sales' };
@@ -7,19 +7,32 @@ export default function EnquiryForm() {
   const [form, setForm] = useState(empty);
   const [submissionId, setSubmissionId] = useState(() => crypto.randomUUID());
   const [status, setStatus] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const submitting = useRef(false);
+  const submitted = useRef(false);
 
-  const update = (field) => (e) => setForm({ ...form, [field]: e.target.value });
+  const update = (field) => (e) => {
+    submitted.current = false;
+    setForm({ ...form, [field]: e.target.value });
+  };
 
   async function submit(e) {
     e.preventDefault();
+    if (submitting.current || submitted.current) return;
+    submitting.current = true;
+    setIsSubmitting(true);
     setStatus('Sending...');
     try {
       await api('/leads', { method: 'POST', body: { ...form, submission_id: submissionId } });
+      submitted.current = true;
       setStatus('Thanks! We will be in touch.');
       setForm(empty);
       setSubmissionId(crypto.randomUUID());
     } catch (err) {
       setStatus(err.message);
+    } finally {
+      submitting.current = false;
+      setIsSubmitting(false);
     }
   }
 
@@ -36,7 +49,7 @@ export default function EnquiryForm() {
           <option value="accounts">Billing question</option>
         </select>
         <textarea placeholder="How can we help?" value={form.message} onChange={update('message')} />
-        <button type="submit">Send</button>
+        <button type="submit" disabled={isSubmitting}>Send</button>
       </form>
       {status && <p>{status}</p>}
     </section>

@@ -49,6 +49,10 @@ Emails are not really sent. They are written to the `outbox` table, so you can s
 node -e "const {DatabaseSync}=require('node:sqlite');console.table(new DatabaseSync('data/lead-desk.db').prepare('select * from outbox order by id desc limit 10').all())"
 ```
 
+The dashboard counter and daily digest use IST calendar days; lead timestamps are stored in UTC. The enquiry form sends a stable `submission_id` for each attempt, so retrying that request returns the existing lead without sending another thank-you email. API clients should reuse the same ID when retrying a submission.
+
+Admins can access every lead, managers can access leads for their team, and members can access their team's unassigned leads and leads assigned to them.
+
 ## Project layout
 
 ```

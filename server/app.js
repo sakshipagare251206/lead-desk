@@ -2,16 +2,13 @@ import express from 'express';
 import { createMailer } from './lib/mailer.js';
 import { leadScope } from './lib/access.js';
 import { runDigest } from './lib/digest.js';
+import { istDayWindow } from './lib/time.js';
 
 const TEAMS = ['sales', 'accounts'];
 
 export function createApp({ db, mailer = createMailer(db), clock = () => new Date() } = {}) {
   const app = express();
   app.use(express.json());
-
-  // Counter for the dashboard. Reset when the day changes.
-  let leadsToday = 0;
-  let counterDay = clock().toDateString();
 
   function currentUser(req) {
     const id = Number(req.get('x-user-id'));
@@ -26,6 +23,13 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
     next();
   }
 
+  function findAuthorizedLead(user, id) {
+    const scope = leadScope(user);
+    return db
+      .prepare(`SELECT * FROM leads WHERE leads.id = ? AND ${scope.where}`)
+      .get(id, ...scope.params);
+  }
+
   app.get('/api/health', (req, res) => res.json({ ok: true }));
 
   app.get('/api/users', (req, res) => {
@@ -38,48 +42,79 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
     if (!name?.trim() || !email?.includes('@') || !message?.trim()) {
       return res.status(400).json({ error: 'Name, a valid email and a message are required' });
     }
-    const leadTeam = TEAMS.includes(team) ? team : 'sales';
-
-    await mailer.send({
-      to: email,
-      subject: 'Thanks for your enquiry',
-      body: `Hi ${name.trim()}, thanks for getting in touch. Our ${leadTeam} team will reply shortly.`,
-    });
-
-    const result = db
-      .prepare('INSERT INTO leads (name, email, phone, message, team, submission_id) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(name.trim(), email.trim(), phone ?? null, message.trim(), leadTeam, submission_id ?? null);
-
-    if (clock().toDateString() !== counterDay) {
-      counterDay = clock().toDateString();
-      leadsToday = 0;
+    if (
+      submission_id != null &&
+      (typeof submission_id !== 'string' || !submission_id.trim() || submission_id.trim().length > 200)
+    ) {
+      return res.status(400).json({ error: 'Submission ID must be a non-empty string of at most 200 characters' });
     }
-    leadsToday += 1;
+    const leadTeam = TEAMS.includes(team) ? team : 'sales';
+    const submissionId = submission_id?.trim() || null;
+    const insertLead = db.prepare(
+      'INSERT INTO leads (name, email, phone, message, team, submission_id) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    db.exec('BEGIN IMMEDIATE');
+    let result;
+    try {
+      if (submissionId) {
+        const existing = db
+          .prepare('SELECT lead_id FROM lead_submissions WHERE submission_id = ?')
+          .get(submissionId);
+        if (existing) {
+          db.exec('COMMIT');
+          return res.status(200).json({ id: Number(existing.lead_id) });
+        }
+      }
+
+      result = insertLead.run(name.trim(), email.trim(), phone ?? null, message.trim(), leadTeam, submissionId);
+      if (submissionId) {
+        db.prepare('INSERT INTO lead_submissions (submission_id, lead_id) VALUES (?, ?)').run(
+          submissionId,
+          result.lastInsertRowid,
+        );
+      }
+
+      mailer.enqueue({
+        to: email.trim(),
+        subject: 'Thanks for your enquiry',
+        body: `Hi ${name.trim()}, thanks for getting in touch. Our ${leadTeam} team will reply shortly.`,
+      });
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
 
     res.status(201).json({ id: Number(result.lastInsertRowid) });
   });
 
   app.get('/api/stats', (req, res) => {
-    res.json({ leadsToday });
+    const { start, end } = istDayWindow(clock());
+    const { count } = db
+      .prepare('SELECT COUNT(*) AS count FROM leads WHERE created_at >= ? AND created_at < ?')
+      .get(start.toISOString(), end.toISOString());
+    res.json({ leadsToday: count });
   });
 
   app.get('/api/leads', requireUser, (req, res) => {
     const scope = leadScope(req.user);
     const leads = db
-      .prepare(`SELECT * FROM leads WHERE ${scope.where} ORDER BY created_at DESC`)
+      .prepare(
+        `SELECT leads.*, owners.name AS owner_name, COUNT(notes.id) AS notes_count
+         FROM leads
+         LEFT JOIN users AS owners ON owners.id = leads.owner_id
+         LEFT JOIN notes ON notes.lead_id = leads.id
+         WHERE ${scope.where}
+         GROUP BY leads.id
+         ORDER BY leads.created_at DESC`,
+      )
       .all(...scope.params);
 
-    const rows = leads.map((lead) => {
-      const owner = lead.owner_id ? db.prepare('SELECT name FROM users WHERE id = ?').get(lead.owner_id) : null;
-      const { count } = db.prepare('SELECT COUNT(*) AS count FROM notes WHERE lead_id = ?').get(lead.id);
-      return { ...lead, owner_name: owner?.name ?? null, notes_count: count };
-    });
-
-    res.json(rows);
+    res.json(leads);
   });
 
   app.get('/api/leads/:id', requireUser, (req, res) => {
-    const lead = db.prepare('SELECT * FROM leads WHERE id = ?').get(Number(req.params.id));
+    const lead = findAuthorizedLead(req.user, Number(req.params.id));
     if (!lead) return res.status(404).json({ error: 'Lead not found' });
 
     const notes = db
@@ -96,7 +131,7 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
   app.post('/api/leads/:id/notes', requireUser, (req, res) => {
     const text = req.body?.text?.trim();
     if (!text) return res.status(400).json({ error: 'Note text is required' });
-    const lead = db.prepare('SELECT id FROM leads WHERE id = ?').get(Number(req.params.id));
+    const lead = findAuthorizedLead(req.user, Number(req.params.id));
     if (!lead) return res.status(404).json({ error: 'Lead not found' });
 
     const result = db
